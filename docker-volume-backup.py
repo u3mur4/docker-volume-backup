@@ -10,8 +10,9 @@ import pwd
 import grp
 import argparse
 from datetime import datetime
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Any, Set
 
+# --- Attempt to import required libraries ---
 try:
     import requests
 except ImportError:
@@ -23,15 +24,6 @@ try:
 except ImportError:
     print("Error: The 'PyYAML' library is required. Please install it using 'pip install pyyaml'")
     sys.exit(1)
-
-# --- Configuration ---
-
-# Base directory for all volume backups
-BACKUP_BASE_DIR = "/mnt/data/backup/docker-volumes"
-
-# --- Backup File Permissions ---
-# User to set read permissions for after backup is complete
-TARGET_USER = "fumito"
 
 # --- Constants ---
 DOCKER_CMD = shutil.which("docker") or "docker" # Find docker executable
@@ -47,7 +39,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
-# --- Data Structure for Services --- Modified: Removed container_name
+# --- Data Structure for Services ---
 class ServiceInfo:
     def __init__(self, compose_dir: str, service_name: str, volumes: List[str]):
         if not service_name:
@@ -63,11 +55,17 @@ class ServiceInfo:
         return (f"ServiceInfo(service='{self.service_name}', "
                 f"compose_file='{self.compose_file}', volumes={self.volumes})")
 
-# --- Function to parse YAML config file --- Modified: Use compose_dir, remove container_name
-def parse_config(config_path: str) -> Optional[List[ServiceInfo]]:
-    """Parses the YAML configuration file and returns a list of ServiceInfo objects."""
+# --- Configuration Loading Function ---
+def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
+    """Loads configuration from YAML file."""
     logging.info(f"Loading configuration from: {config_path}")
-    services_to_backup = []
+    config: Dict[str, Any] = {
+        'backup_base_dir': None,
+        'target_user': None,
+        'gotify': None,
+        'services': []
+    }
+
     try:
         with open(config_path, 'r') as f:
             config_data = yaml.safe_load(f)
@@ -81,17 +79,66 @@ def parse_config(config_path: str) -> Optional[List[ServiceInfo]]:
         logging.critical(f"CRITICAL ERROR: An unexpected error occurred reading configuration file '{config_path}': {e}")
         return None
 
-    if not config_data or 'services' not in config_data:
-        logging.error(f"Configuration file '{config_path}' is empty or missing the 'services' key.")
-        return []
+    if not config_data:
+        logging.error(f"Configuration file '{config_path}' is empty.")
+        return config # Return default empty config
 
-    if not isinstance(config_data['services'], list):
-        logging.error(f"The 'services' key in '{config_path}' must contain a list.")
-        return []
+    # --- Load Global Settings ---
+    config['backup_base_dir'] = config_data.get('backup_base_dir')
+    config['target_user'] = config_data.get('target_user') # Optional, can be None or empty
 
+    if not config['backup_base_dir']:
+        logging.critical(f"CRITICAL ERROR: 'backup_base_dir' is missing or empty in '{config_path}'.")
+        return None
+    if not os.path.isabs(config['backup_base_dir']):
+         logging.critical(f"CRITICAL ERROR: 'backup_base_dir' ('{config['backup_base_dir']}') must be an absolute path in '{config_path}'.")
+         return None
+
+    logging.info(f" -> Backup Base Directory: {config['backup_base_dir']}")
+    if config['target_user']:
+        logging.info(f" -> Target User for Permissions: {config['target_user']}")
+    else:
+        logging.info(" -> Target User for Permissions: Not specified (will skip final permission setting).")
+
+
+    # --- Load Gotify Settings (Optional) ---
+    gotify_config = config_data.get('gotify')
+    if isinstance(gotify_config, dict) and gotify_config.get('enabled', False):
+        url = gotify_config.get('url')
+        token = gotify_config.get('token')
+        notify_on = gotify_config.get('notify_on', [])
+        priorities = gotify_config.get('priority', {})
+
+        if url and token:
+            config['gotify'] = {
+                'url': url.rstrip('/'), # Remove trailing slash if present
+                'token': token,
+                'notify_on': set(notify_on) if isinstance(notify_on, list) else set(),
+                'priority': {
+                    'start': priorities.get('start', 4),
+                    'finish_success': priorities.get('finish_success', 5),
+                    'finish_fail': priorities.get('finish_fail', 8),
+                }
+            }
+            logging.info(f" -> Gotify Notifications: Enabled (URL: {config['gotify']['url']}, Notify on: {', '.join(config['gotify']['notify_on']) or 'None'})")
+        else:
+            logging.warning(f" -> Gotify configuration found but 'url' or 'token' is missing or empty. Notifications disabled.")
+            config['gotify'] = None # Disable if incomplete
+    else:
+        logging.info(" -> Gotify Notifications: Disabled or not configured.")
+        config['gotify'] = None
+
+    # --- Load Service Definitions ---
+    if 'services' not in config_data or not isinstance(config_data['services'], list):
+        logging.warning(f"No 'services' list found or it's not a list in '{config_path}'. No services will be backed up.")
+        return config # Return config with empty services list
+
+    services_to_backup = []
     for i, service_config in enumerate(config_data['services']):
+        if not isinstance(service_config, dict):
+            logging.error(f"Service entry #{i+1} in '{config_path}' is not a dictionary. Skipping.")
+            continue
         try:
-            # Validate required keys - Removed container_name, changed to compose_dir
             required_keys = ['compose_dir', 'service_name', 'volumes']
             if not all(key in service_config for key in required_keys):
                  missing = [key for key in required_keys if key not in service_config]
@@ -102,25 +149,22 @@ def parse_config(config_path: str) -> Optional[List[ServiceInfo]]:
                  logging.error(f"Service entry #{i+1} ('{service_config.get('service_name', 'N/A')}') in '{config_path}' has a 'volumes' key that is not a list. Skipping.")
                  continue
 
-            # Get absolute path directly from config
-            full_compose_dir = service_config['compose_dir']
-
             service_info = ServiceInfo(
-                compose_dir=full_compose_dir, # Use directly
+                compose_dir=service_config['compose_dir'],
                 service_name=service_config['service_name'],
-                # container_name removed
                 volumes=service_config['volumes']
             )
             services_to_backup.append(service_info)
             logging.debug(f"Loaded service config: {service_info}")
 
-        except ValueError as e: # Catch validation errors from ServiceInfo constructor
+        except ValueError as e:
             logging.error(f"Error processing service entry #{i+1} from '{config_path}': {e}. Skipping.")
         except Exception as e:
             logging.error(f"Unexpected error processing service entry #{i+1} from '{config_path}': {e}. Skipping.")
 
+    config['services'] = services_to_backup
     logging.info(f"Successfully loaded {len(services_to_backup)} service configurations.")
-    return services_to_backup
+    return config
 
 # --- Helper Functions ---
 
@@ -142,15 +186,14 @@ def run_command(command: List[str], check: bool = True, capture_output: bool = F
             logging.debug(f" -> stderr: {result.stderr.strip()}")
         return result
     except subprocess.CalledProcessError as e:
-        # Log error only if check=True, otherwise it's expected behavior
         if check:
             logging.error(f"Command failed: {command_str} (Return Code: {e.returncode})")
             if e.stdout: logging.error(f" -> stdout: {e.stdout.strip()}")
             if e.stderr: logging.error(f" -> stderr: {e.stderr.strip()}")
-            return None # Indicate failure when check=True caused exception
+            return None
         else:
             logging.debug(f"Command finished with non-zero code (check=False): {command_str} (Return Code: {e.returncode})")
-            return e # Return the CompletedProcess object even on failure if check=False
+            return e
     except subprocess.TimeoutExpired:
         logging.error(f"Command timed out: {command_str}")
         return None
@@ -162,16 +205,18 @@ def run_command(command: List[str], check: bool = True, capture_output: bool = F
         return None
 
 
-def set_backup_permissions(base_dir: str, target_user: str) -> bool:
+def set_backup_permissions(base_dir: str, target_user: Optional[str]) -> bool:
     """Sets ownership and read permissions on the backup directory using sudo."""
+    if not target_user:
+        logging.info("Target user not specified, skipping permission setting.")
+        return True # Not an error to skip
+
     logging.info(f"Setting ownership and read permissions for user '{target_user}' on backup directory: {base_dir}")
 
-    # Check if base directory exists
     if not os.path.isdir(base_dir):
         logging.error(f"Base backup directory '{base_dir}' does not exist. Cannot set permissions.")
         return False
 
-    # Check if target user exists
     try:
         user_info = pwd.getpwnam(target_user)
         target_gid = user_info.pw_gid
@@ -187,14 +232,12 @@ def set_backup_permissions(base_dir: str, target_user: str) -> bool:
         logging.error("sudo command not found. Cannot set permissions.")
         return False
 
-    # Change ownership recursively
     logging.info(f" -> Changing ownership recursively to {target_user}:{target_group} (requires sudo)...")
     chown_cmd = [SUDO_CMD, "chown", "-R", f"{target_user}:{target_group}", base_dir]
     if run_command(chown_cmd) is None:
         logging.error(f"Failed to change ownership of '{base_dir}'. Check sudo permissions or run script as root.")
         return False
 
-    # Set permissions recursively
     logging.info(" -> Setting permissions recursively (User: rwX, Group/Other: rX)...")
     chmod_cmd = [SUDO_CMD, "chmod", "-R", "u=rwX,go=rX", base_dir]
     if run_command(chmod_cmd) is None:
@@ -204,25 +247,21 @@ def set_backup_permissions(base_dir: str, target_user: str) -> bool:
     logging.info(f"Permissions set successfully for '{base_dir}'.")
     return True
 
-# Modified: Renamed and uses docker-compose ps
 def is_service_running(compose_file: str, service_name: str) -> bool:
     """Checks if a specific service defined in a compose file is running."""
     if not os.path.isfile(compose_file):
         logging.error(f"Compose file '{compose_file}' not found. Cannot check status for service '{service_name}'.")
-        return False # Treat as not running if compose file is missing
+        return False
 
     cmd = [DOCKER_CMD, "compose", "-f", compose_file, "ps", "--filter", "status=running", "-q", service_name]
-    result = run_command(cmd, check=False, capture_output=True) # Don't fail script, check output
+    result = run_command(cmd, check=False, capture_output=True)
 
-    # Check=False means result could be a CalledProcessError object on failure
     if isinstance(result, subprocess.CalledProcessError):
-        # docker-compose returns non-zero if service doesn't exist or other issues
         logging.warning(f"Command failed checking status for service '{service_name}' in '{compose_file}'. Assuming not running. Error: {result.stderr.strip()}")
         return False
     elif result is None:
-        # run_command handles timeouts, file not found etc.
         logging.error(f"Failed to execute docker compose command for service '{service_name}'. Cannot determine status.")
-        return False # Can't determine, assume not running for safety
+        return False
     elif result.stdout.strip():
         logging.debug(f"Service '{service_name}' from '{compose_file}' is running.")
         return True
@@ -238,7 +277,7 @@ def stop_container(compose_file: str, service_name: str) -> bool:
     if run_command(cmd) is None:
         logging.error(f"Failed to stop service '{service_name}' gracefully. Check container logs.")
         return False
-    time.sleep(3) # Allow time for docker daemon to sync
+    time.sleep(3)
     logging.info(f"Service '{service_name}' stopped.")
     return True
 
@@ -268,7 +307,7 @@ def get_volume_host_path(volume_name: str) -> Optional[str]:
         return path
 
 def backup_volume(volume_name: str, backup_base_dir: str, service_backup_name: str) -> bool:
-    """Backs up a single named volume using rsync, placing it under the service_backup_name directory."""
+    """Backs up a single named volume using rsync."""
     if not volume_name:
         logging.warning(f"Empty volume name provided for service '{service_backup_name}'. Skipping volume backup.")
         return True
@@ -278,32 +317,26 @@ def backup_volume(volume_name: str, backup_base_dir: str, service_backup_name: s
         logging.error(f"Failed to get host path for volume '{volume_name}'. Skipping backup for this volume (service: '{service_backup_name}').")
         return False
 
-    # Check if the source volume directory actually exists and is accessible
     if not os.path.isdir(volume_host_path):
         logging.error(f"Source volume path '{volume_host_path}' for volume '{volume_name}' (service: '{service_backup_name}') does not exist or is not accessible. Skipping.")
         if volume_host_path.startswith("/var/lib/docker/volumes") and os.geteuid() != 0:
              logging.warning(" -> This path often requires root privileges. Consider running the script with sudo.")
         return False
 
-    # Use service_backup_name for the subdirectory - Modified
     destination_path = os.path.join(backup_base_dir, service_backup_name, volume_name)
 
     logging.info(f"Backing up volume '{volume_name}' (service: '{service_backup_name}') from '{volume_host_path}'")
     logging.info(f" -> Destination: '{destination_path}'")
 
-    # Create destination directory if it doesn't exist
     try:
         os.makedirs(destination_path, exist_ok=True)
     except OSError as e:
         logging.error(f"Failed to create backup directory '{destination_path}': {e}")
         return False
 
+    # Add trailing slash to source for rsync to copy contents *into* destination
     source_path_rsync = os.path.join(volume_host_path, '')
 
-    # Use rsync for efficient backup
-    # -a: archive mode (recursive, preserves permissions, times, etc.)
-    # --delete: delete files in destination that don't exist in source
-    # --exclude: exclude patterns (like Syncthing temp files)
     rsync_base_cmd = [
         RSYNC_CMD, "-a", "--delete",
         "--exclude", ".sync",
@@ -311,7 +344,6 @@ def backup_volume(volume_name: str, backup_base_dir: str, service_backup_name: s
         source_path_rsync, destination_path
     ]
 
-    # Check if we need sudo for rsync
     run_with_sudo = False
     if os.geteuid() != 0 and not os.access(volume_host_path, os.R_OK | os.X_OK):
          logging.warning(f"Read/execute permissions may be lacking for '{volume_host_path}'. Attempting rsync with sudo.")
@@ -330,24 +362,76 @@ def backup_volume(volume_name: str, backup_base_dir: str, service_backup_name: s
     logging.info(f"Volume '{volume_name}' backup completed successfully for service '{service_backup_name}'.")
     return True
 
-# --- Main Backup Logic ---
+def send_gotify_notification(config: Dict[str, Any], title: str, message: str, priority: int):
+    """Sends a notification via Gotify if configured."""
+    if not config or not config.get('gotify'):
+        logging.debug("Gotify not configured or disabled, skipping notification.")
+        return
 
-def main(services_to_backup: List[ServiceInfo]) -> int:
+    gotify_conf = config['gotify']
+    url = gotify_conf['url']
+    token = gotify_conf['token']
+    api_url = f"{url}/message?token={token}"
+
+    payload = {
+        "title": title,
+        "message": message,
+        "priority": priority
+    }
+
+    try:
+        logging.debug(f"Sending Gotify notification to {url}...")
+        response = requests.post(api_url, json=payload, timeout=REQUESTS_TIMEOUT)
+        response.raise_for_status() # Raise HTTPError for bad responses (4xx or 5xx)
+        logging.debug(f"Gotify notification sent successfully. Response: {response.status_code}")
+    except requests.exceptions.RequestException as e:
+        logging.error(f"Failed to send Gotify notification to {url}: {e}")
+    except Exception as e:
+        logging.error(f"An unexpected error occurred sending Gotify notification: {e}")
+
+# --- Main Backup Logic ---
+def main(config: Dict[str, Any]) -> int:
     """Main function to orchestrate the backup process."""
     start_time = datetime.now()
+    script_hostname = os.uname().nodename # Get hostname for messages
+    backup_base_dir = config['backup_base_dir']
+    target_user = config['target_user']
+    services_to_backup = config['services']
+    gotify_config = config.get('gotify')
+    gotify_notify_on: Set[str] = gotify_config['notify_on'] if gotify_config else set()
+    gotify_priority: Dict[str, int] = gotify_config['priority'] if gotify_config else {}
+
     logging.info("Starting Docker named volume backup process...")
+
+    # Send Start Notification
+    if 'start' in gotify_notify_on:
+        send_gotify_notification(
+            config,
+            title=f"Backup Started on {script_hostname}",
+            message=f"Docker volume backup process initiated.\nBase Dir: {backup_base_dir}",
+            priority=gotify_priority.get('start', 4)
+        )
+
     script_exit_code = 0
     overall_backup_errors = 0
 
     # --- Initial Checks and Setup ---
     try:
-        os.makedirs(BACKUP_BASE_DIR, exist_ok=True)
-        logging.info(f"Base backup directory ensured: {BACKUP_BASE_DIR}")
+        os.makedirs(backup_base_dir, exist_ok=True)
+        logging.info(f"Base backup directory ensured: {backup_base_dir}")
     except OSError as e:
-        logging.critical(f"CRITICAL ERROR: Failed to create base backup directory '{BACKUP_BASE_DIR}': {e}")
-        return 1
+        logging.critical(f"CRITICAL ERROR: Failed to create base backup directory '{backup_base_dir}': {e}")
+        # Send Fail Notification (if enabled for fail)
+        if 'finish_fail' in gotify_notify_on:
+             send_gotify_notification(
+                 config,
+                 title=f"Backup FAILED on {script_hostname}",
+                 message=f"CRITICAL: Could not create base backup directory '{backup_base_dir}'.\nError: {e}",
+                 priority=gotify_priority.get('finish_fail', 8)
+             )
+        return 1 # Critical failure, exit immediately
 
-    # Check user permissions
+    # Check user permissions early
     current_uid = os.geteuid()
     is_root = current_uid == 0
     try:
@@ -361,37 +445,38 @@ def main(services_to_backup: List[ServiceInfo]) -> int:
         logging.warning(" -> This might lead to permission errors accessing Docker engine or volume data.")
         logging.warning(" -> Consider running with 'sudo' or adding the user to the 'docker' group.")
 
-    if not is_root and TARGET_USER:
+    if not is_root and target_user:
         if not SUDO_CMD:
-             logging.warning(f"Script not run as root, and 'sudo' command not found. Final permission setting for '{TARGET_USER}' will likely fail.")
+             logging.warning(f"Script not run as root, and 'sudo' command not found. Final permission setting for '{target_user}' will likely fail.")
         else:
-             logging.warning(f"Script not run as root. Setting final permissions for '{TARGET_USER}' will require passwordless 'sudo' access for 'chown' and 'chmod'.")
+             # Check if sudo requires password (basic check, not foolproof)
+             check_sudo = subprocess.run([SUDO_CMD, "-n", "true"], capture_output=True)
+             if check_sudo.returncode != 0:
+                 logging.warning(f"Script not run as root. Setting final permissions for '{target_user}' might require passwordless 'sudo' access for 'chown' and 'chmod'.")
+
 
     if not services_to_backup:
-         logging.error("No service configurations loaded. Exiting.")
-         return 1
+         logging.warning("No services configured to back up.")
+         # Proceed to cleanup/final notification, but mark as potentially non-zero if expected services
+         # script_exit_code = 1 # Or keep 0 if this is acceptable
 
     try:
         # --- Service Backup Loop ---
         for service_info in services_to_backup:
-            # Use service_name for logging identification - Modified
             logging.info(f"--- Processing backup for service: '{service_info.service_name}' ---")
             service_backup_errors = 0
 
-            # Validate compose file existence
             if not os.path.isfile(service_info.compose_file):
                 logging.error(f"Compose file not found for service '{service_info.service_name}': {service_info.compose_file}. Skipping.")
                 overall_backup_errors += 1
                 script_exit_code = 1
                 continue
 
-            # Log service details - Modified
             logging.info(f" -> Service: '{service_info.service_name}', Compose File: '{service_info.compose_file}'")
 
             was_running = False
-            stop_successful = True # Assume success if not running or stop not needed
+            stop_successful = True
 
-            # Check if service is running using the new function - Modified
             if is_service_running(service_info.compose_file, service_info.service_name):
                 logging.info(f" -> Service '{service_info.service_name}' is running. Will stop for backup.")
                 was_running = True
@@ -399,21 +484,19 @@ def main(services_to_backup: List[ServiceInfo]) -> int:
                     logging.error(f"Failed to stop '{service_info.service_name}'. Skipping backup for this service to avoid data inconsistency.")
                     service_backup_errors += 1
                     stop_successful = False
-                else:
-                    stop_successful = True
+                # else: stop_successful remains True
             else:
                 logging.info(f" -> Service '{service_info.service_name}' is not running. Backing up volumes directly.")
-                stop_successful = True
+                # stop_successful remains True
 
-            # Proceed with volume backups
+            # Proceed with volume backups only if stop was successful (or not needed)
             if stop_successful:
                 if not service_info.volumes:
                     logging.info(f" -> No named volumes listed for '{service_info.service_name}'. Skipping volume backup step.")
                 else:
                     logging.info(f" -> Processing volumes: {', '.join(service_info.volumes)}")
                     for volume_name in service_info.volumes:
-                        # Pass service_name to backup_volume for directory structure - Modified
-                        if not backup_volume(volume_name, BACKUP_BASE_DIR, service_info.service_name):
+                        if not backup_volume(volume_name, backup_base_dir, service_info.service_name):
                             logging.error(f"Backup failed for volume '{volume_name}' of service '{service_info.service_name}'.")
                             service_backup_errors += 1
             else:
@@ -421,26 +504,23 @@ def main(services_to_backup: List[ServiceInfo]) -> int:
 
 
             # Restart the service if it was running and stop was successful
-            restart_needed = was_running and stop_successful
-            if restart_needed:
+            if was_running and stop_successful:
                 logging.info(f" -> Attempting to restart service '{service_info.service_name}' as it was running before.")
                 if not start_container(service_info.compose_file, service_info.service_name):
                     logging.error(f"Failed to restart '{service_info.service_name}' after backup! Manual check required.")
                     service_backup_errors += 1
             elif was_running and not stop_successful:
                  logging.warning(f" -> Service '{service_info.service_name}' was stopped due to errors and will NOT be restarted automatically.")
-            elif not was_running:
-                 logging.info(f" -> Service '{service_info.service_name}' was not running initially, leaving as is.")
+            # elif not was_running: # No need for log message here, handled implicitly
 
 
-            # Log service summary - Modified
             if service_backup_errors == 0:
                 logging.info(f" -> Backup process completed successfully for service '{service_info.service_name}'.")
             else:
                 logging.error(f" -> Backup process completed with {service_backup_errors} ERRORS for service '{service_info.service_name}'.")
                 overall_backup_errors += service_backup_errors
                 script_exit_code = 1
-            print("") # Add a blank line for readability
+            print("") # Blank line for readability
 
         # --- End of Service Loop ---
         logging.info("--- Docker volume backup process loop finished. ---")
@@ -449,38 +529,55 @@ def main(services_to_backup: List[ServiceInfo]) -> int:
         if overall_backup_errors > 0:
             logging.warning(f"Proceeding to set final permissions despite {overall_backup_errors} errors during the backup process.")
 
-        if TARGET_USER:
-            if not set_backup_permissions(BACKUP_BASE_DIR, TARGET_USER):
-                logging.error(f"Failed to set final ownership/permissions on '{BACKUP_BASE_DIR}' for user '{TARGET_USER}'.")
-                script_exit_code = 1
-            else:
-                logging.info(f"Final permissions set successfully on '{BACKUP_BASE_DIR}' for user '{TARGET_USER}'.")
-        else:
-             logging.info("Skipping final permission setting as TARGET_USER is not defined.")
+        # Pass target_user from loaded config
+        if not set_backup_permissions(backup_base_dir, target_user):
+            logging.error(f"Failed to set final ownership/permissions on '{backup_base_dir}'.")
+            script_exit_code = 1 # Mark failure if permission setting fails
+        # No else needed, success message is in set_backup_permissions
 
 
     except Exception as e:
         logging.critical(f"An unexpected critical error occurred during the backup process: {e}", exc_info=True)
         script_exit_code = 1
+        overall_backup_errors += 1 # Count critical failure as an error
     finally:
-        # --- Cleanup Actions ---
-        logging.info("Running cleanup tasks...")
-
+        # --- Final Summary and Notification ---
         end_time = datetime.now()
         duration = end_time - start_time
-        logging.info(f"Backup script finished. Total execution time: {duration}")
+        # Format duration nicely
+        duration_str = str(duration).split('.')[0] # Remove microseconds
+
+        logging.info("Running final tasks...")
 
         if script_exit_code == 0:
-            logging.info("All backup operations completed successfully.")
+            log_msg = f"Backup completed successfully."
+            if len(services_to_backup) == 0:
+                 log_msg = "Backup script finished, but no services were configured."
+            final_title = f"Backup Successful on {script_hostname}"
+            final_message = f"{log_msg}\nDuration: {duration_str}\nBacked up {len(services_to_backup)} service(s)."
+            final_priority = gotify_priority.get('finish_success', 5)
+            notify_event = 'finish_success'
+            logging.info(log_msg)
         else:
-            logging.error(f"Backup process completed with {overall_backup_errors} total errors.")
+            log_msg = f"Backup process completed with {overall_backup_errors} total errors."
+            final_title = f"Backup FAILED on {script_hostname}"
+            final_message = f"{log_msg}\nDuration: {duration_str}\nPlease check the logs."
+            final_priority = gotify_priority.get('finish_fail', 8)
+            notify_event = 'finish_fail'
+            logging.error(log_msg)
+
+        logging.info(f"Total execution time: {duration_str}")
+
+        # Send Final Notification
+        if notify_event in gotify_notify_on:
+            send_gotify_notification(config, final_title, final_message, final_priority)
 
         return script_exit_code
 
 # --- Script Entry Point ---
 if __name__ == "__main__":
     # --- Argument Parsing ---
-    parser = argparse.ArgumentParser(description="Backup Docker named volumes for specified services using docker-compose.")
+    parser = argparse.ArgumentParser(description="Backup Docker named volumes specified in a YAML config file.")
     parser.add_argument(
         "-c", "--config",
         default=DEFAULT_CONFIG_FILE,
@@ -493,19 +590,19 @@ if __name__ == "__main__":
     # --- Basic Command Checks ---
     if not DOCKER_CMD:
         logging.critical("CRITICAL ERROR: 'docker' command not found. Please install Docker.")
-        sys.exit(1)
+        sys.exit(2) # Use distinct exit codes
     if not RSYNC_CMD:
         logging.critical("CRITICAL ERROR: 'rsync' command not found. Please install rsync.")
+        sys.exit(2)
+
+    # --- Load Configuration ---
+    config = load_configuration(config_file_path)
+
+    if config is None:
+        # Critical errors already logged by load_configuration
         sys.exit(1)
+    # backup_base_dir is validated inside load_configuration
 
-    # --- Load Configuration --- Modified: No COMPOSE_ROOT_DIR needed
-    loaded_services = parse_config(config_file_path)
-
-    if loaded_services is None:
-        sys.exit(1)
-    elif not loaded_services:
-         logging.warning("Configuration loaded successfully, but no services were defined to back up.")
-         sys.exit(0)
-
-    exit_code = main(loaded_services)
+    # --- Run Main Backup Logic ---
+    exit_code = main(config)
     sys.exit(exit_code)
