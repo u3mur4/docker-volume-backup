@@ -11,6 +11,7 @@ import grp
 import argparse
 from datetime import datetime
 from typing import List, Dict, Optional, Any, Set
+import urllib.parse
 
 # --- Attempt to import required libraries ---
 try:
@@ -30,6 +31,7 @@ DOCKER_CMD = shutil.which("docker") or "docker" # Find docker executable
 RSYNC_CMD = shutil.which("rsync") or "rsync"
 SUDO_CMD = shutil.which("sudo") or "sudo"
 REQUESTS_TIMEOUT = (10, 30) # connect_timeout, read_timeout
+UPTIME_KUMA_TIMEOUT = 10 # Timeout specifically for Uptime Kuma ping
 DEFAULT_CONFIG_FILE = "backup_config.yaml"
 
 # --- Logging Setup ---
@@ -63,6 +65,7 @@ def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
         'backup_base_dir': None,
         'target_user': None,
         'gotify': None,
+        'uptime_kuma': None,
         'services': []
     }
 
@@ -100,7 +103,6 @@ def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
     else:
         logging.info(" -> Target User for Permissions: Not specified (will skip final permission setting).")
 
-
     # --- Load Gotify Settings (Optional) ---
     gotify_config = config_data.get('gotify')
     if isinstance(gotify_config, dict) and gotify_config.get('enabled', False):
@@ -122,11 +124,28 @@ def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
             }
             logging.info(f" -> Gotify Notifications: Enabled (URL: {config['gotify']['url']}, Notify on: {', '.join(config['gotify']['notify_on']) or 'None'})")
         else:
-            logging.warning(f" -> Gotify configuration found but 'url' or 'token' is missing or empty. Notifications disabled.")
+            logging.warning(" -> Gotify configuration found but 'url' or 'token' is missing or empty. Notifications disabled.")
             config['gotify'] = None # Disable if incomplete
     else:
         logging.info(" -> Gotify Notifications: Disabled or not configured.")
         config['gotify'] = None
+
+    # --- Load Uptime Kuma Settings (Optional)
+    kuma_config = config_data.get('uptime_kuma')
+    if isinstance(kuma_config, dict) and kuma_config.get('enabled', False):
+        push_url = kuma_config.get('push_url')
+        if push_url and push_url.strip().startswith(('http', 'https')):
+            config['uptime_kuma'] = {
+                'push_url': push_url.strip()
+            }
+            logging.info(f" -> Uptime Kuma Push: Enabled (URL: {config['uptime_kuma']['push_url']})")
+        else:
+            logging.warning(" -> Uptime Kuma configuration found but 'push_url' is missing, empty, or invalid. Push disabled.")
+            config['uptime_kuma'] = None # Disable if incomplete
+    else:
+        logging.info(" -> Uptime Kuma Push: Disabled or not configured.")
+        config['uptime_kuma'] = None
+    # --- End Uptime Kuma Section ---
 
     # --- Load Service Definitions ---
     if 'services' not in config_data or not isinstance(config_data['services'], list):
@@ -389,6 +408,44 @@ def send_gotify_notification(config: Dict[str, Any], title: str, message: str, p
     except Exception as e:
         logging.error(f"An unexpected error occurred sending Gotify notification: {e}")
 
+def send_uptime_kuma_ping(config: Dict[str, Any], success: bool, duration_s: float):
+    """Sends a ping to the configured Uptime Kuma push URL."""
+    if not config or not config.get('uptime_kuma'):
+        logging.debug("Uptime Kuma push not configured or disabled, skipping ping.")
+        return
+
+    kuma_conf = config['uptime_kuma']
+    base_push_url = kuma_conf['push_url']
+    status = "up" if success else "down"
+    msg = "OK" if success else "FAILED"
+    # Format duration to milliseconds integer
+    ping_ms = int(duration_s * 1000)
+
+    # Use urlparse to safely add/replace query parameters
+    url_parts = urllib.parse.urlparse(base_push_url)
+    query = urllib.parse.parse_qs(url_parts.query)
+    query['status'] = [status]
+    query['msg'] = [msg]
+    query['ping'] = [str(ping_ms)] # Add ping duration
+
+    # Rebuild the URL
+    # Encode the query parameters properly
+    final_query_string = urllib.parse.urlencode(query, doseq=True)
+    final_push_url = urllib.parse.urlunparse(url_parts._replace(query=final_query_string))
+
+    try:
+        logging.info(f"Sending Uptime Kuma ping to {final_push_url[:final_push_url.find('?')] if '?' in final_push_url else final_push_url} (status={status}, msg={msg}, ping={ping_ms}ms)")
+        response = requests.get(final_push_url, timeout=UPTIME_KUMA_TIMEOUT)
+        response.raise_for_status()
+        logging.info(f"Uptime Kuma ping sent successfully (HTTP {response.status_code}).")
+    except requests.exceptions.Timeout:
+        logging.warning(f"Uptime Kuma ping timed out after {UPTIME_KUMA_TIMEOUT}s.")
+    except requests.exceptions.RequestException as e:
+        logging.warning(f"Failed to send Uptime Kuma ping: {e}")
+    except Exception as e:
+        logging.warning(f"An unexpected error occurred sending Uptime Kuma ping: {e}")
+
+
 # --- Main Backup Logic ---
 def main(config: Dict[str, Any]) -> int:
     """Main function to orchestrate the backup process."""
@@ -403,7 +460,7 @@ def main(config: Dict[str, Any]) -> int:
 
     logging.info("Starting Docker named volume backup process...")
 
-    # Send Start Notification
+    # Send Start Notification (Gotify)
     if 'start' in gotify_notify_on:
         send_gotify_notification(
             config,
@@ -429,6 +486,9 @@ def main(config: Dict[str, Any]) -> int:
                  message=f"CRITICAL: Could not create base backup directory '{backup_base_dir}'.\nError: {e}",
                  priority=gotify_priority.get('finish_fail', 8)
              )
+        # Send Uptime Kuma Failure Ping before exiting prematurely
+        duration = datetime.now() - start_time
+        send_uptime_kuma_ping(config, success=False, duration_s=duration.total_seconds())
         return 1 # Critical failure, exit immediately
 
     # Check user permissions early
@@ -549,8 +609,10 @@ def main(config: Dict[str, Any]) -> int:
 
         logging.info("Running final tasks...")
 
-        if script_exit_code == 0:
-            log_msg = f"Backup completed successfully."
+        final_success = (script_exit_code == 0)
+
+        if final_success:
+            log_msg = "Backup completed successfully."
             if len(services_to_backup) == 0:
                  log_msg = "Backup script finished, but no services were configured."
             final_title = f"Backup Successful on {script_hostname}"
@@ -568,9 +630,12 @@ def main(config: Dict[str, Any]) -> int:
 
         logging.info(f"Total execution time: {duration_str}")
 
-        # Send Final Notification
+        # Send Final Gotify Notification (if applicable)
         if notify_event in gotify_notify_on:
             send_gotify_notification(config, final_title, final_message, final_priority)
+
+        # --- Send Uptime Kuma Ping (Always attempt if configured)
+        send_uptime_kuma_ping(config, success=final_success, duration_s=duration.total_seconds())
 
         return script_exit_code
 
