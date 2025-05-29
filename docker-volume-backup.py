@@ -9,9 +9,10 @@ import shutil
 import pwd
 import grp
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Any, Set
 import urllib.parse
+import re
 
 # --- Attempt to import required libraries ---
 try:
@@ -43,7 +44,7 @@ logging.basicConfig(
 
 # --- Data Structure for Services ---
 class ServiceInfo:
-    def __init__(self, compose_dir: str, service_name: str, volumes: List[str]):
+    def __init__(self, compose_dir: str, service_name: str, volumes: List[str], backup_interval_str: Optional[str] = None):
         if not service_name:
              raise ValueError("service_name cannot be empty.")
         if not compose_dir or not os.path.isabs(compose_dir):
@@ -52,10 +53,49 @@ class ServiceInfo:
         self.compose_file = os.path.join(compose_dir, "docker-compose.yml")
         self.service_name = service_name # Used for backup folder name & service operations
         self.volumes = [v.strip() for v in volumes if v and v.strip()] # Clean up volume names
+        self.backup_interval_str = backup_interval_str
+        self.backup_interval_seconds: Optional[int] = None
 
     def __repr__(self):
         return (f"ServiceInfo(service='{self.service_name}', "
-                f"compose_file='{self.compose_file}', volumes={self.volumes})")
+                f"compose_file='{self.compose_file}', volumes={self.volumes}, "
+                f"interval='{self.backup_interval_str}')")
+
+# --- Helper Function for Interval Parsing --- ADDED SECTION
+def parse_interval_to_seconds(interval_str: Optional[str]) -> Optional[int]:
+    """
+    Parses an interval string (e.g., "1 week", "3 days", "10h", "30m") into seconds.
+    Returns None if the string is None, empty, or invalid.
+    Supported units: week(s)/w, day(s)/d, hour(s)/h, minute(s)/min/m, second(s)/sec/s.
+    """
+    if not interval_str or not interval_str.strip():
+        return None
+
+    interval_str_lower = interval_str.lower().strip()
+    # Regex: digits, optional whitespace, unit (w, week, weeks, d, day, days, etc.), optional 's' for plural, end of string
+    match = re.match(r"(\d+)\s*(week|w|day|d|hour|h|minute|min|m|second|sec|s)(?:s)?$", interval_str_lower)
+    if not match:
+        # This warning is generic; a more specific one will be logged by the caller with service context.
+        logging.debug(f"Invalid interval format: '{interval_str}'. Examples: '7 days', '2w', '24h', '30m'.")
+        return None
+
+    value = int(match.group(1))
+    unit_part = match.group(2)
+    unit_char = unit_part[0] # Get first char of unit: w, d, h, m, s
+
+    if unit_char == 'w': # week
+        return value * 7 * 24 * 60 * 60
+    elif unit_char == 'd': # day
+        return value * 24 * 60 * 60
+    elif unit_char == 'h': # hour
+        return value * 60 * 60
+    elif unit_char == 'm': # minute
+        return value * 60
+    elif unit_char == 's': # second
+        return value
+    else: # Should not be reached due to regex structure
+        logging.warning(f"Unknown interval unit from: '{interval_str}'. This should not happen.")
+        return None
 
 # --- Configuration Loading Function ---
 def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
@@ -168,11 +208,25 @@ def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
                  logging.error(f"Service entry #{i+1} ('{service_config.get('service_name', 'N/A')}') in '{config_path}' has a 'volumes' key that is not a list. Skipping.")
                  continue
 
+            backup_interval_value = service_config.get('backup_interval')
+
             service_info = ServiceInfo(
                 compose_dir=service_config['compose_dir'],
                 service_name=service_config['service_name'],
-                volumes=service_config['volumes']
+                volumes=service_config['volumes'],
+                backup_interval_str=backup_interval_value
             )
+
+            # Parse the interval string into seconds
+            if backup_interval_value:
+                parsed_seconds = parse_interval_to_seconds(backup_interval_value)
+                if parsed_seconds is not None:
+                    service_info.backup_interval_seconds = parsed_seconds
+                    # Use timedelta for human-readable logging of the interval
+                    logging.info(f" -> Service '{service_info.service_name}' backup interval set: {backup_interval_value} ({timedelta(seconds=parsed_seconds)})")
+                else:
+                    logging.warning(f"Backup interval '{backup_interval_value}' for service '{service_info.service_name}' is invalid and will be ignored.")
+
             services_to_backup.append(service_info)
             logging.debug(f"Loaded service config: {service_info}")
 
@@ -471,6 +525,8 @@ def main(config: Dict[str, Any]) -> int:
 
     script_exit_code = 0
     overall_backup_errors = 0
+    actually_backed_up_count = 0
+    skipped_services_count = 0
 
     # --- Initial Checks and Setup ---
     try:
@@ -517,14 +573,47 @@ def main(config: Dict[str, Any]) -> int:
 
     if not services_to_backup:
          logging.warning("No services configured to back up.")
-         # Proceed to cleanup/final notification, but mark as potentially non-zero if expected services
-         # script_exit_code = 1 # Or keep 0 if this is acceptable
 
     try:
         # --- Service Backup Loop ---
         for service_info in services_to_backup:
             logging.info(f"--- Processing backup for service: '{service_info.service_name}' ---")
             service_backup_errors = 0
+
+            # --- Interval Check ---
+            if service_info.backup_interval_seconds is not None:
+                # Path to the service-specific backup directory (e.g., /mnt/backup/servicename)
+                service_backup_target_dir = os.path.join(backup_base_dir, service_info.service_name)
+
+                if os.path.isdir(service_backup_target_dir):
+                    try:
+                        last_mod_time_epoch = os.path.getmtime(service_backup_target_dir)
+                        current_time_epoch = time.time()
+                        backup_age_seconds = current_time_epoch - last_mod_time_epoch
+
+                        if backup_age_seconds < service_info.backup_interval_seconds:
+                            # Human-readable age and interval using timedelta
+                            age_td = timedelta(seconds=int(backup_age_seconds))
+                            interval_td = timedelta(seconds=service_info.backup_interval_seconds)
+                            interval_str_config = service_info.backup_interval_str or "N/A"
+
+                            logging.info(f" -> Skipping backup for '{service_info.service_name}'. Last backup is {age_td} old (less than interval {interval_td} / '{interval_str_config}').")
+                            skipped_services_count += 1
+                            print("") # Blank line for readability
+                            continue # Skip to the next service
+                        else:
+                            age_td = timedelta(seconds=int(backup_age_seconds))
+                            interval_td = timedelta(seconds=service_info.backup_interval_seconds)
+                            interval_str_config = service_info.backup_interval_str or "N/A"
+                            logging.info(f" -> Proceeding with backup for '{service_info.service_name}'. Last backup is {age_td} old (interval: {interval_td} / '{interval_str_config}').")
+                    except OSError as e:
+                        logging.warning(f" -> Could not get modification time for '{service_backup_target_dir}': {e}. Proceeding with backup for '{service_info.service_name}'.")
+                else:
+                    # No previous backup directory, so proceed with backup if interval is set
+                    interval_str_config = service_info.backup_interval_str or "N/A"
+                    logging.info(f" -> No previous backup directory found for '{service_info.service_name}' at '{service_backup_target_dir}'. Proceeding with backup (configured interval: '{interval_str_config}').")
+            # --- Interval Check ---
+
 
             if not os.path.isfile(service_info.compose_file):
                 logging.error(f"Compose file not found for service '{service_info.service_name}': {service_info.compose_file}. Skipping.")
@@ -544,12 +633,9 @@ def main(config: Dict[str, Any]) -> int:
                     logging.error(f"Failed to stop '{service_info.service_name}'. Skipping backup for this service to avoid data inconsistency.")
                     service_backup_errors += 1
                     stop_successful = False
-                # else: stop_successful remains True
             else:
                 logging.info(f" -> Service '{service_info.service_name}' is not running. Backing up volumes directly.")
-                # stop_successful remains True
 
-            # Proceed with volume backups only if stop was successful (or not needed)
             if stop_successful:
                 if not service_info.volumes:
                     logging.info(f" -> No named volumes listed for '{service_info.service_name}'. Skipping volume backup step.")
@@ -563,7 +649,6 @@ def main(config: Dict[str, Any]) -> int:
                 logging.info(f" -> Skipping volume backups for '{service_info.service_name}' due to earlier stop failure.")
 
 
-            # Restart the service if it was running and stop was successful
             if was_running and stop_successful:
                 logging.info(f" -> Attempting to restart service '{service_info.service_name}' as it was running before.")
                 if not start_container(service_info.compose_file, service_info.service_name):
@@ -571,11 +656,12 @@ def main(config: Dict[str, Any]) -> int:
                     service_backup_errors += 1
             elif was_running and not stop_successful:
                  logging.warning(f" -> Service '{service_info.service_name}' was stopped due to errors and will NOT be restarted automatically.")
-            # elif not was_running: # No need for log message here, handled implicitly
 
 
             if service_backup_errors == 0:
                 logging.info(f" -> Backup process completed successfully for service '{service_info.service_name}'.")
+                # This service was not skipped by interval and completed without errors
+                actually_backed_up_count += 1 # ADDED
             else:
                 logging.error(f" -> Backup process completed with {service_backup_errors} ERRORS for service '{service_info.service_name}'.")
                 overall_backup_errors += service_backup_errors
@@ -585,63 +671,78 @@ def main(config: Dict[str, Any]) -> int:
         # --- End of Service Loop ---
         logging.info("--- Docker volume backup process loop finished. ---")
 
-        # --- Set Final Backup Permissions ---
         if overall_backup_errors > 0:
             logging.warning(f"Proceeding to set final permissions despite {overall_backup_errors} errors during the backup process.")
 
-        # Pass target_user from loaded config
         if not set_backup_permissions(backup_base_dir, target_user):
             logging.error(f"Failed to set final ownership/permissions on '{backup_base_dir}'.")
-            script_exit_code = 1 # Mark failure if permission setting fails
-        # No else needed, success message is in set_backup_permissions
+            script_exit_code = 1
 
 
     except Exception as e:
         logging.critical(f"An unexpected critical error occurred during the backup process: {e}", exc_info=True)
         script_exit_code = 1
-        overall_backup_errors += 1 # Count critical failure as an error
+        overall_backup_errors += 1
     finally:
-        # --- Final Summary and Notification ---
         end_time = datetime.now()
         duration = end_time - start_time
-        # Format duration nicely
-        duration_str = str(duration).split('.')[0] # Remove microseconds
+        duration_str = str(duration).split('.')[0]
 
         logging.info("Running final tasks...")
 
         final_success = (script_exit_code == 0)
+        total_configured_services = len(services_to_backup)
 
         if final_success:
-            log_msg = "Backup completed successfully."
-            if len(services_to_backup) == 0:
-                 log_msg = "Backup script finished, but no services were configured."
-            final_title = f"Backup Successful on {script_hostname}"
-            final_message = f"{log_msg}\nDuration: {duration_str}\nBacked up {len(services_to_backup)} service(s)."
+            log_msg = "Backup check completed." # Default message
+            if total_configured_services == 0:
+                 log_msg = "Backup script finished: No services were configured."
+            elif actually_backed_up_count > 0:
+                log_msg = f"Backup completed successfully for {actually_backed_up_count} service(s)."
+            elif skipped_services_count == total_configured_services and total_configured_services > 0:
+                 log_msg = f"Backup check completed: All {skipped_services_count} configured service(s) were up-to-date and skipped."
+            elif total_configured_services > 0 and actually_backed_up_count == 0 and skipped_services_count == 0:
+                 log_msg = f"Backup process finished: No services were actively backed up (check config or service states)."
+
+
+            final_title = f"Backup Status on {script_hostname}"
+            final_message = (
+                f"{log_msg}\nDuration: {duration_str}\n"
+                f"Total services configured: {total_configured_services}\n"
+                f" -> Actively backed up: {actually_backed_up_count}\n"
+                f" -> Skipped (up-to-date): {skipped_services_count}"
+            )
             final_priority = gotify_priority.get('finish_success', 5)
             notify_event = 'finish_success'
             logging.info(log_msg)
+            logging.info(f"Summary: Total {total_configured_services}, Backed up {actually_backed_up_count}, Skipped {skipped_services_count}")
         else:
-            log_msg = f"Backup process completed with {overall_backup_errors} total errors."
+            log_msg = f"Backup process FAILED with {overall_backup_errors} total error(s) reported."
             final_title = f"Backup FAILED on {script_hostname}"
-            final_message = f"{log_msg}\nDuration: {duration_str}\nPlease check the logs."
+            final_message = (
+                f"{log_msg}\nDuration: {duration_str}\n"
+                f"Total services configured: {total_configured_services}\n"
+                f" -> Successfully backed up: {actually_backed_up_count}\n"
+                f" -> Skipped (up-to-date): {skipped_services_count}\n"
+                f"Reported errors: {overall_backup_errors}. Please check the logs."
+            )
             final_priority = gotify_priority.get('finish_fail', 8)
             notify_event = 'finish_fail'
             logging.error(log_msg)
+            logging.error(f"Summary: Total {total_configured_services}, Backed up {actually_backed_up_count}, Skipped {skipped_services_count}, Errors {overall_backup_errors}")
+
 
         logging.info(f"Total execution time: {duration_str}")
 
-        # Send Final Gotify Notification (if applicable)
         if notify_event in gotify_notify_on:
             send_gotify_notification(config, final_title, final_message, final_priority)
 
-        # --- Send Uptime Kuma Ping (Always attempt if configured)
         send_uptime_kuma_ping(config, success=final_success, duration_s=duration.total_seconds())
 
         return script_exit_code
 
 # --- Script Entry Point ---
 if __name__ == "__main__":
-    # --- Argument Parsing ---
     parser = argparse.ArgumentParser(description="Backup Docker named volumes specified in a YAML config file.")
     parser.add_argument(
         "-c", "--config",
@@ -652,22 +753,17 @@ if __name__ == "__main__":
     args = parser.parse_args()
     config_file_path = args.config
 
-    # --- Basic Command Checks ---
     if not DOCKER_CMD:
         logging.critical("CRITICAL ERROR: 'docker' command not found. Please install Docker.")
-        sys.exit(2) # Use distinct exit codes
+        sys.exit(2)
     if not RSYNC_CMD:
         logging.critical("CRITICAL ERROR: 'rsync' command not found. Please install rsync.")
         sys.exit(2)
 
-    # --- Load Configuration ---
     config = load_configuration(config_file_path)
 
     if config is None:
-        # Critical errors already logged by load_configuration
         sys.exit(1)
-    # backup_base_dir is validated inside load_configuration
 
-    # --- Run Main Backup Logic ---
     exit_code = main(config)
     sys.exit(exit_code)
