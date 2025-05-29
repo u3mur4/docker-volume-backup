@@ -661,7 +661,21 @@ def main(config: Dict[str, Any]) -> int:
             if service_backup_errors == 0:
                 logging.info(f" -> Backup process completed successfully for service '{service_info.service_name}'.")
                 # This service was not skipped by interval and completed without errors
-                actually_backed_up_count += 1 # ADDED
+                actually_backed_up_count += 1
+                if service_info.volumes or service_info.backup_interval_seconds is not None:
+                    service_backup_target_dir = os.path.join(backup_base_dir, service_info.service_name)
+                    try:
+                        # Ensure the service's base backup directory exists, especially if no volumes were backed up
+                        # but an interval is set (os.makedirs is idempotent).
+                        if not os.path.isdir(service_backup_target_dir):
+                            os.makedirs(service_backup_target_dir, exist_ok=True)
+                            logging.info(f" -> Ensured service backup directory exists: '{service_backup_target_dir}'.")
+                        
+                        os.utime(service_backup_target_dir, None) # Sets atime and mtime to current time
+                        logging.info(f" -> Updated modification time for backup directory '{service_backup_target_dir}'.")
+                    except OSError as e:
+                        # Log a warning but don't fail the entire backup script for this.
+                        logging.warning(f" -> Could not create or update modification time for '{service_backup_target_dir}': {e}")
             else:
                 logging.error(f" -> Backup process completed with {service_backup_errors} ERRORS for service '{service_info.service_name}'.")
                 overall_backup_errors += service_backup_errors
