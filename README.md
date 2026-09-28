@@ -52,6 +52,7 @@ Each service to back up must have:
 | `compose_dir` | Absolute path to the docker-compose directory |
 | `service_name` | Name of the service in the compose file |
 | `volumes` | List of named volumes to back up |
+| `skip` | Optional list of rsync exclude patterns to skip within each volume (for example, `files_trashbin`) |
 | `backup_interval` | Optional interval to skip backups (e.g., `1w`, `3d`, `24h`, `30m`) |
 
 ### Gotify Notifications (Optional)
@@ -91,6 +92,14 @@ services:
     volumes:
       - traefik_letsencrypt
     backup_interval: 1w
+
+  - compose_dir: /mnt/data/docker-compose/nextcloud
+    service_name: nextcloud
+    volumes:
+      - nextcloud_data
+    skip:
+      - "files_trashbin"
+      - "*/files_trashbin"
 ```
 
 ## Backup Process

@@ -44,7 +44,7 @@ logging.basicConfig(
 
 # --- Data Structure for Services ---
 class ServiceInfo:
-    def __init__(self, compose_dir: str, service_name: str, volumes: List[str], backup_interval_str: Optional[str] = None):
+    def __init__(self, compose_dir: str, service_name: str, volumes: List[str], backup_interval_str: Optional[str] = None, skip_paths: Optional[List[str]] = None):
         if not service_name:
              raise ValueError("service_name cannot be empty.")
         if not compose_dir or not os.path.isabs(compose_dir):
@@ -55,11 +55,12 @@ class ServiceInfo:
         self.volumes = [v.strip() for v in volumes if v and v.strip()] # Clean up volume names
         self.backup_interval_str = backup_interval_str
         self.backup_interval_seconds: Optional[int] = None
+        self.skip_paths = [p.strip() for p in (skip_paths or []) if isinstance(p, str) and p.strip()]
 
     def __repr__(self):
         return (f"ServiceInfo(service='{self.service_name}', "
                 f"compose_file='{self.compose_file}', volumes={self.volumes}, "
-                f"interval='{self.backup_interval_str}')")
+                f"skip_paths={self.skip_paths}, interval='{self.backup_interval_str}')")
 
 # --- Helper Function for Interval Parsing --- ADDED SECTION
 def parse_interval_to_seconds(interval_str: Optional[str]) -> Optional[int]:
@@ -96,6 +97,27 @@ def parse_interval_to_seconds(interval_str: Optional[str]) -> Optional[int]:
     else: # Should not be reached due to regex structure
         logging.warning(f"Unknown interval unit from: '{interval_str}'. This should not happen.")
         return None
+
+
+def normalize_skip_paths(raw_skip_paths: Any) -> List[str]:
+    """Normalizes skip/exclude list values from YAML into a clean list of rsync patterns."""
+    if raw_skip_paths is None:
+        return []
+    if isinstance(raw_skip_paths, str):
+        raw_skip_paths = [raw_skip_paths]
+    if not isinstance(raw_skip_paths, list):
+        logging.warning(f"Skip paths value must be a list of strings, got '{type(raw_skip_paths).__name__}'. Ignoring it.")
+        return []
+
+    normalized: List[str] = []
+    for pattern in raw_skip_paths:
+        if not isinstance(pattern, str):
+            logging.warning(f"Skip pattern '{pattern}' is not a string. Ignoring it.")
+            continue
+        cleaned = pattern.strip()
+        if cleaned:
+            normalized.append(cleaned)
+    return normalized
 
 # --- Configuration Loading Function ---
 def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
@@ -209,12 +231,15 @@ def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
                  continue
 
             backup_interval_value = service_config.get('backup_interval')
+            skip_paths_config = service_config.get('skip', service_config.get('exclude', service_config.get('skip_paths', [])))
+            normalized_skip_paths = normalize_skip_paths(skip_paths_config)
 
             service_info = ServiceInfo(
                 compose_dir=service_config['compose_dir'],
                 service_name=service_config['service_name'],
                 volumes=service_config['volumes'],
-                backup_interval_str=backup_interval_value
+                backup_interval_str=backup_interval_value,
+                skip_paths=normalized_skip_paths
             )
 
             # Parse the interval string into seconds
@@ -226,6 +251,9 @@ def load_configuration(config_path: str) -> Optional[Dict[str, Any]]:
                     logging.info(f" -> Service '{service_info.service_name}' backup interval set: {backup_interval_value} ({timedelta(seconds=parsed_seconds)})")
                 else:
                     logging.warning(f"Backup interval '{backup_interval_value}' for service '{service_info.service_name}' is invalid and will be ignored.")
+
+            if service_info.skip_paths:
+                logging.info(f" -> Service '{service_info.service_name}' skip patterns: {', '.join(service_info.skip_paths)}")
 
             services_to_backup.append(service_info)
             logging.debug(f"Loaded service config: {service_info}")
@@ -379,7 +407,7 @@ def get_volume_host_path(volume_name: str) -> Optional[str]:
         logging.debug(f"Found host path for volume '{volume_name}': {path}")
         return path
 
-def backup_volume(volume_name: str, backup_base_dir: str, service_backup_name: str) -> bool:
+def backup_volume(volume_name: str, backup_base_dir: str, service_backup_name: str, skip_paths: Optional[List[str]] = None) -> bool:
     """Backs up a single named volume using rsync."""
     if not volume_name:
         logging.warning(f"Empty volume name provided for service '{service_backup_name}'. Skipping volume backup.")
@@ -414,8 +442,16 @@ def backup_volume(volume_name: str, backup_base_dir: str, service_backup_name: s
         RSYNC_CMD, "-a", "--delete",
         "--exclude", ".sync",
         "--exclude", "*/.sync",
-        source_path_rsync, destination_path
     ]
+
+    if skip_paths:
+        logging.info(f" -> Skipping rsync pattern(s): {', '.join(skip_paths)}")
+        for skip_pattern in skip_paths:
+            clean_pattern = skip_pattern.strip()
+            if clean_pattern:
+                rsync_base_cmd.extend(["--exclude", clean_pattern])
+
+    rsync_base_cmd.extend([source_path_rsync, destination_path])
 
     run_with_sudo = False
     if os.geteuid() != 0 and not os.access(volume_host_path, os.R_OK | os.X_OK):
@@ -642,7 +678,7 @@ def main(config: Dict[str, Any]) -> int:
                 else:
                     logging.info(f" -> Processing volumes: {', '.join(service_info.volumes)}")
                     for volume_name in service_info.volumes:
-                        if not backup_volume(volume_name, backup_base_dir, service_info.service_name):
+                        if not backup_volume(volume_name, backup_base_dir, service_info.service_name, service_info.skip_paths):
                             logging.error(f"Backup failed for volume '{volume_name}' of service '{service_info.service_name}'.")
                             service_backup_errors += 1
             else:
